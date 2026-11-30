@@ -3,7 +3,7 @@ import {test} from "node:test";
 import {mkdtemp, writeFile, rm} from "node:fs/promises";
 import {tmpdir} from "node:os";
 import path from "node:path";
-import {recordRequest, AssetHashes, compare, Snapshot} from "./browserTrace";
+import {recordRequest, AssetHashes, compare, scopeFullRender, Snapshot, unchangedBuild} from "./browserTrace";
 
 test("baseline browser assets scope generated output, missing assets and new stories", async t => {
     const dir = await mkdtemp(path.join(tmpdir(), "dd-assets"));
@@ -23,14 +23,67 @@ test("baseline browser assets scope generated output, missing assets and new sto
     await writeFile(path.join(dir, "iframe.html"), "new preview");
     assert.deepEqual(await compare(snapshot, "chromium", ids, new AssetHashes(dir)), ids);
     await assert.rejects(compare(snapshot, "other", ids, assets), /settings changed/);
+    // Comparing everything is cheap: no coverage threshold, just the affected list.
     const many = Array.from({length: 100}, (_, i) => String(i));
-    await assert.rejects(compare({...snapshot, groups: [{ids: many, paths: [], external: true}]}, "chromium", many, assets), /90%/);
+    assert.deepEqual(await compare({...snapshot, groups: [{ids: many, paths: [], external: true}]}, "chromium", many, assets), many);
+});
+
+async function baselineBuild(t: any) {
+    const dir = await mkdtemp(path.join(tmpdir(), "dd-build"));
+    t.after(() => rm(dir, {recursive: true, force: true}));
+    await writeFile(path.join(dir, "iframe.html"), "<script src=main.1.js>");
+    await writeFile(path.join(dir, "main.1.js"), "preview");
+    await writeFile(path.join(dir, "a.1.js"), "a");
+    await writeFile(path.join(dir, "b.1.js"), "b");
+    const assets = new AssetHashes(dir);
+    for (const p of ["iframe.html", "main.1.js", "a.1.js", "b.1.js"]) await assets.get(p);
+    const ids = Array.from({length: 40}, (_, i) => (i < 20 ? "a" : "b") + i);
+    const snapshot: Snapshot = {version: 1, settings: "chromium", hashes: {...assets.values}, groups: [
+        {ids: ids.slice(0, 20), paths: ["iframe.html", "main.1.js", "a.1.js"], external: false},
+        {ids: ids.slice(20), paths: ["iframe.html", "main.1.js", "b.1.js"], external: false},
+    ]};
+    return {dir, ids, snapshot};
+}
+
+test("a graph-only full render is scoped by the browser trace; global rules and failures stay full", async t => {
+    const {dir, ids, snapshot} = await baselineBuild(t);
+    await writeFile(path.join(dir, "b.1.js"), "b changed");
+    const preview = {full: true, affectedStoryIds: [], reason: "shared preview dependency changed", fromGraph: true};
+    const scoped = await scopeFullRender(preview, snapshot, "chromium", ids, new AssetHashes(dir));
+    assert.equal(scoped.full, false);
+    assert.deepEqual(scoped.affectedStoryIds, ids.slice(20));
+    assert.match(scoped.reason, /^Source trace: full \(shared preview dependency changed\); browser trace: 20\/40 stories/);
+    // New stories have no baseline observation, so they are always affected.
+    assert.deepEqual((await scopeFullRender(preview, snapshot, "chromium", [...ids, "new"], new AssetHashes(dir))).affectedStoryIds,
+        [...ids.slice(20), "new"]);
+    const global = {full: true, affectedStoryIds: [], reason: "global file changed: package-lock.json"};
+    assert.equal(await scopeFullRender(global, snapshot, "chromium", ids, new AssetHashes(dir)), global);
+    const failed = await scopeFullRender(preview, snapshot, "other settings", ids, new AssetHashes(dir));
+    assert.ok(failed.full);
+    assert.match(failed.reason, /settings changed/);
+});
+
+test("a byte-identical build with the same stories renders nothing", async t => {
+    const {dir, ids, snapshot} = await baselineBuild(t);
+    assert.ok(await unchangedBuild(snapshot, "chromium", ids, new AssetHashes(dir)));
+    assert.deepEqual(await compare(snapshot, "chromium", ids, new AssetHashes(dir)), []);
+    assert.ok(!await unchangedBuild(snapshot, "other", ids, new AssetHashes(dir)));
+    assert.ok(!await unchangedBuild(snapshot, "chromium", ids.slice(1), new AssetHashes(dir)));
+    assert.ok(!await unchangedBuild(snapshot, "chromium", [...ids, "new"], new AssetHashes(dir)));
+    const external = {...snapshot, groups: snapshot.groups.map((g, i) => ({...g, external: i === 0}))};
+    assert.ok(!await unchangedBuild(external, "chromium", ids, new AssetHashes(dir)));
+    // A recorded file outside every group still has to match.
+    assert.ok(!await unchangedBuild({...snapshot, hashes: {...snapshot.hashes, "font.woff2": "old"}}, "chromium", ids, new AssetHashes(dir)));
+    await writeFile(path.join(dir, "a.1.js"), "a changed");
+    assert.ok(!await unchangedBuild(snapshot, "chromium", ids, new AssetHashes(dir)));
 });
 
 test("record only local request paths and mark external or untraceable input", () => {
     const paths = new Set<string>();
     assert.ok(recordRequest("http://localhost:345/a%20b.svg?v=1", "http://localhost:345", paths));
     assert.ok(!recordRequest("https://fonts.example/x", "http://localhost:345", paths));
+    // Build metadata (project.json carries a build timestamp) is not a story input.
+    assert.ok(recordRequest("http://localhost:345/project.json", "http://localhost:345", paths));
     assert.deepEqual([...paths], ["a b.svg"]);
 });
 

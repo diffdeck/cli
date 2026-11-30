@@ -28,7 +28,7 @@ import {createRequire} from "node:module";
 import {boolOption, ParsedArgs, productOption, stringOption} from "../args";
 import {AUTH_HEADER, buildUrl, DEFAULT_HOST, errorMessage, uploadMultipart, UploadFile} from "../http";
 import {createTarGz, countFiles} from "../tar";
-import {AssetHashes, cacheFile, carryGroups, compare, Group, matchingSnapshot, recordRequest, Snapshot} from "../browserTrace";
+import {AssetHashes, cacheFile, carryGroups, compare, Group, matchingSnapshot, recordRequest, scopeFullRender, Snapshot, unchangedBuild} from "../browserTrace";
 import {metadataOnly} from "../npmMetadata";
 import {readSourceGraph, traceAffectedStories} from "../turbosnap";
 
@@ -483,21 +483,37 @@ export async function runScreenshotStorybook(parsed: ParsedArgs): Promise<number
                         /\.(png|jpe?g|webp|avif|svg|gif|ico|woff2?|ttf|otf|css)$/i.test(f));
                     const lockFallback = trace.full && changed.some(f =>
                         lockPath.test(f) && trace.reason === `global file changed: ${f}`);
+                    // An explicit --global rule always forces a full render.
+                    const explicitGlobal = changed.some(f => extraGlobalPatterns.some(re => re.test(f)));
+                    const ids = stories.map(s => s.id);
                     if (cache && baselineId) {
                         try {
                             const data: Snapshot = JSON.parse(await fsp.readFile(cacheFile(cache, host, baselineId), "utf8"));
                             if (matchingSnapshot(data, settings)) previous = data;
                         } catch { /* New, evicted or legacy build. */ }
                     }
+                    // Every file the baseline recorded is byte-identical and the story set
+                    // is the same: whatever the source diff says, nothing can render
+                    // differently, so carry everything forward. It hashes with its own
+                    // budget so a large build cannot starve the comparisons below; a
+                    // changed build usually stops at its first differing file.
+                    let buildUnchanged = false;
+                    if (previous && !explicitGlobal) {
+                        try {
+                            buildUnchanged = await unchangedBuild(previous, settings, ids, new AssetHashes(dir));
+                        } catch { /* Over budget or unreadable: decide below. */ }
+                    }
+                    let browserScoped = false;
                     if (cache && !previous) {
                         trace = {full: true, affectedStoryIds: [], reason: "no matching baseline browser trace"};
-                    } else if (previous && (lockFallback || unknownInput || (removedSource.length > 0 && !previous.source)) && !changed.some(f => extraGlobalPatterns.some(re => re.test(f)))) {
+                    } else if (buildUnchanged) {
+                        trace = {full: false, affectedStoryIds: [], reason: "build unchanged since baseline"};
+                    } else if (previous && (lockFallback || unknownInput || (removedSource.length > 0 && !previous.source)) && !explicitGlobal) {
                         const start = Date.now();
                         try {
                             if (lockFallback) {
                                 trace = traceAffectedStories({...traceOptions, metadataPaths: new Set(changed.filter(f => lockPath.test(f)))});
                             }
-                            const ids = stories.map(s => s.id);
                             const affected = await compare(previous, settings, ids, assets);
                             if (!trace.full) {
                                 const selected = new Set([...affected, ...trace.affectedStoryIds]);
@@ -509,7 +525,7 @@ export async function runScreenshotStorybook(parsed: ParsedArgs): Promise<number
                         }
                     }
                     const baselineSource = previous?.source;
-                    if (!trace.full && baselineSource) {
+                    if (!trace.full && !buildUnchanged && baselineSource) {
                         const oldTrace = traceAffectedStories({...traceOptions, graph: baselineSource.graph,
                             stories: baselineSource.stories,
                             // Lockfile/config decisions already ran against the current build. Trace
@@ -519,10 +535,19 @@ export async function runScreenshotStorybook(parsed: ParsedArgs): Promise<number
                         if (oldTrace.full) trace = oldTrace;
                         else trace.affectedStoryIds.push(...oldTrace.affectedStoryIds);
                     }
+                    // The source graph gave up on scoping (shared preview import, most
+                    // stories reached, untrusted graph): compare every story's observed
+                    // browser inputs instead. Global file rules stay full.
+                    if (previous && trace.full && trace.fromGraph && !explicitGlobal) {
+                        const start = Date.now();
+                        trace = await scopeFullRender(trace, previous, settings, ids, assets);
+                        browserScoped = !trace.full;
+                        if (browserScoped) console.error(`${trace.reason} (${Date.now() - start}ms).`);
+                    }
                     // A production build may erase an edit (types, comments, unused
                     // code). Check only the candidate stories, and keep them all if
                     // their baseline inputs cannot be compared within budget.
-                    if (previous && !trace.full && !lockFallback && !unknownInput && trace.affectedStoryIds.length) {
+                    if (previous && !trace.full && !buildUnchanged && !browserScoped && !lockFallback && !unknownInput && trace.affectedStoryIds.length) {
                         const candidates = [...new Set(trace.affectedStoryIds)];
                         try {
                             trace.affectedStoryIds = await compare(previous, settings, candidates, assets);
@@ -533,6 +558,14 @@ export async function runScreenshotStorybook(parsed: ParsedArgs): Promise<number
                     }
                     if (trace.full) {
                         console.error(`Full render: ${trace.reason}.`);
+                    } else if (buildUnchanged) {
+                        renderStories = [];
+                        incremental = true;
+                        const at = baseNum != null ? ` #${baseNum}` : "";
+                        console.error(
+                            `Incremental: build unchanged since baseline${at} — rendering 0/${stories.length}, ` +
+                                `carrying ${stories.length} forward.`,
+                        );
                     } else {
                         const affected = new Set(trace.affectedStoryIds);
                         // Stories with no importPath can't be traced — render them to be safe.

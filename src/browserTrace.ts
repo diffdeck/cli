@@ -1,4 +1,4 @@
-import type {SourceGraph} from "./turbosnap";
+import type {SourceGraph, TraceResult} from "./turbosnap";
 // Each worker reuses a page. Associate every resource requested in a chunk with
 // every story in that chunk: modules and fonts can stay in memory across switches.
 import {createHash} from "node:crypto";
@@ -22,6 +22,10 @@ export function matchingSnapshot(value: any, settings: string): value is Snapsho
 
 export const cacheFile = (dir: string, host: string, id: string) => path.join(dir, digest(host + "\n" + id) + ".json");
 
+// Build metadata that never feeds a rendered story. Storybook stamps project.json
+// with a build time (generatedAt), and preview-stats.json is the Webpack graph.
+const NOT_INPUTS = new Set(["project.json", "preview-stats.json"]);
+
 export function recordRequest(url: string, origin: string, paths: Set<string>): boolean {
     try {
         const u = new URL(url);
@@ -29,7 +33,7 @@ export function recordRequest(url: string, origin: string, paths: Set<string>): 
         if (u.origin !== origin) return false;
         const resource = decodeURIComponent(u.pathname).replace(/^\/+/, "") || "index.html";
         if (resource.split(/[\\/]/).includes("..") || resource.includes("\\")) return false;
-        paths.add(resource);
+        if (!NOT_INPUTS.has(resource)) paths.add(resource);
         return true;
     } catch { return false; }
 }
@@ -58,7 +62,9 @@ export class AssetHashes {
 }
 
 // A story must have complete observations for all capture lanes. Writers only
-// save snapshots after the whole render and upload succeeded.
+// save snapshots after the whole render and upload succeeded. Hashing every
+// observed file is cheap next to rendering, so this always returns the full list
+// of affected stories; only the 512 MiB hashing budget makes it throw.
 export async function compare(snapshot: Snapshot, settings: string, ids: string[], assets: AssetHashes) {
     if (snapshot.version !== 1 || snapshot.settings !== settings) throw Error("capture settings changed");
     const covered = new Set<string>();
@@ -76,9 +82,42 @@ export async function compare(snapshot: Snapshot, settings: string, ids: string[
             covered.add(id);
             if (changed) affected.add(id);
         }
-        if (ids.length >= 20 && affected.size >= ids.length * 0.9) throw Error("at least 90% of stories affected");
     }
     return ids.filter(id => !covered.has(id) || affected.has(id));
+}
+
+// True when the baseline observed exactly these stories and every file it recorded
+// is byte-identical now: the build would render the same pixels, so nothing needs
+// a capture. External or incomplete observations never count as unchanged.
+export async function unchangedBuild(snapshot: Snapshot, settings: string, ids: string[], assets: AssetHashes) {
+    if (snapshot.version !== 1 || snapshot.settings !== settings) return false;
+    const observed = new Set(snapshot.groups.flatMap(g => g.ids));
+    const wanted = new Set(ids);
+    if (observed.size !== wanted.size || [...wanted].some(id => !observed.has(id))) return false;
+    if (snapshot.groups.some(g => g.external || !g.paths.includes("iframe.html"))) return false;
+    // Group paths are a subset of the recorded hashes. Check the shared entry
+    // page first: any changed chunk renames a script it loads.
+    const paths = Object.keys(snapshot.hashes).sort((a, b) => Number(b === "iframe.html") - Number(a === "iframe.html"));
+    for (const p of paths) {
+        if (await assets.get(p) !== snapshot.hashes[p]) return false;
+    }
+    return true;
+}
+
+// The source graph cannot tell a visual edit from one the build erases, so a
+// graph-only full render (shared preview import, most stories reached, untrusted
+// graph) still asks the baseline browser trace which stories saw different files.
+// A global file rule is never relaxed here, and any comparison failure keeps the
+// full render.
+export async function scopeFullRender(trace: TraceResult, previous: Snapshot, settings: string, ids: string[], assets: AssetHashes): Promise<TraceResult> {
+    if (!trace.full || !trace.fromGraph) return trace;
+    try {
+        const affected = await compare(previous, settings, ids, assets);
+        return {full: false, affectedStoryIds: affected,
+            reason: `Source trace: full (${trace.reason}); browser trace: ${affected.length}/${ids.length} stories with changed or unknown inputs`};
+    } catch (e: any) {
+        return {...trace, reason: `${trace.reason}; browser trace: ${e.code || e.message}`};
+    }
 }
 
 // Retain observations for stories that the source graph carried forward. If a
