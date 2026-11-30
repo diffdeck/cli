@@ -69,6 +69,13 @@ export interface TraceResult {
     affectedStoryIds: string[];
     /** Human-readable reason (for logging). */
     reason: string;
+    /**
+     * True when `full` comes only from the source-graph analysis (the walk reached
+     * the shared preview, covered most stories, or the graph can't be trusted), not
+     * from a global file rule. Callers with a baseline browser trace may still scope
+     * the render by comparing the files each story requested.
+     */
+    fromGraph?: boolean;
 }
 
 export interface SourceGraph {
@@ -79,15 +86,15 @@ export function readSourceGraph(statsPath: string): SourceGraph | TraceResult {
     let stats: {modules?: StatsModule[]; filteredModules?: number};
     try {
         if (statSync(statsPath).size > 256 * 1024 * 1024) {
-            return {full: true, affectedStoryIds: [], reason: "webpack stats exceed 256 MiB"};
+            return {full: true, affectedStoryIds: [], reason: "webpack stats exceed 256 MiB", fromGraph: true};
         }
         stats = JSON.parse(readFileSync(statsPath, "utf8"));
     } catch (e: any) {
-        return {full: true, affectedStoryIds: [], reason: `could not read stats: ${e?.message ?? e}`};
+        return {full: true, affectedStoryIds: [], reason: `could not read stats: ${e?.message ?? e}`, fromGraph: true};
     }
     const modules = stats.modules ?? [];
     if (modules.length === 0) {
-        return {full: true, affectedStoryIds: [], reason: "empty/invalid stats"};
+        return {full: true, affectedStoryIds: [], reason: "empty/invalid stats", fromGraph: true};
     }
 
     // Reverse dependency graph over normalised module names: dependents[X] = the
@@ -125,7 +132,7 @@ export function readSourceGraph(statsPath: string): SourceGraph | TraceResult {
         for (const child of m.children ?? []) indexModule(child, parent);
     };
     for (const m of modules) indexModule(m);
-    if (incomplete) return {full: true, affectedStoryIds: [], reason: "incomplete or oversized webpack graph"};
+    if (incomplete) return {full: true, affectedStoryIds: [], reason: "incomplete or oversized webpack graph", fromGraph: true};
 
     const importers: Record<string, string[]> = Object.create(null);
     for (const file of known) importers[file] = [];
@@ -189,6 +196,7 @@ export function traceAffectedStories(opts: {
             full: true,
             affectedStoryIds: [],
             reason: `global-excluded file not found in the bundle graph (can't scope it): ${untraceableExcluded}`,
+            fromGraph: true,
         };
     }
 
@@ -196,7 +204,9 @@ export function traceAffectedStories(opts: {
     // bundle and NOT a global (checked above) can't affect any story's render.
     const seeds = changed.filter((f) => known(f));
 
-    // BFS over dependents to collect every affected module name.
+    // BFS over dependents to collect every affected module name. Stopping early at
+    // 90% or at the shared preview only saves the walk: both results are marked
+    // `fromGraph`, so a baseline browser trace still decides what to render.
     const storyCounts = new Map<string, number>();
     for (const story of opts.stories) {
         const file = normalizeGitPath(story.importPath);
@@ -209,10 +219,10 @@ export function traceAffectedStories(opts: {
         const cur = queue[cursor];
         hits += storyCounts.get(cur) ?? 0;
         if (opts.stories.length >= 20 && hits >= opts.stories.length * 0.9) {
-            return {full: true, affectedStoryIds: [], reason: "at least 90% of stories affected"};
+            return {full: true, affectedStoryIds: [], reason: "at least 90% of stories affected", fromGraph: true};
         }
         if (/(^|\/)\.storybook\/preview\.[cm]?[jt]sx?$/.test(cur)) {
-            return {full: true, affectedStoryIds: [], reason: "shared preview dependency changed"};
+            return {full: true, affectedStoryIds: [], reason: "shared preview dependency changed", fromGraph: true};
         }
         for (const dep of known(cur) ? graph.importers[cur] : []) {
             if (!affected.has(dep)) {

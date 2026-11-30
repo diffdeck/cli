@@ -75,16 +75,19 @@ test("no changed files → nothing affected", () => {
 test("a global file (lockfile) forces a full render", () => {
     const r = traceAffectedStories({statsPath: writeStats(), changedFiles: ["package-lock.json"], stories: STORIES});
     assert.equal(r.full, true);
+    assert.ok(!r.fromGraph);
 });
 
 test("a .storybook change forces a full render", () => {
     const r = traceAffectedStories({statsPath: writeStats(), changedFiles: [".storybook/preview.ts"], stories: STORIES});
     assert.equal(r.full, true);
+    assert.ok(!r.fromGraph);
 });
 
 test("unreadable stats forces a full render", () => {
     const r = traceAffectedStories({statsPath: "/no/such/stats.json", changedFiles: ["src/Button.tsx"], stories: STORIES});
     assert.equal(r.full, true);
+    assert.equal(r.fromGraph, true);
 });
 
 // A graph where a fixture under .storybook/mocks is imported by exactly one story
@@ -155,14 +158,17 @@ test("metadata-only npm changes preserve source tracing and explicit global rule
     assert.ok(traceAffectedStories({...opts, extraGlobalPatterns: [/package-lock/]}).full);
 });
 
-test("broad fan-out stops the walk while a shared preview import forces all variants", () => {
+test("broad fan-out and a shared preview import stop the walk, leaving the decision to a browser trace", () => {
     const statsPath = writeStats();
-    assert.ok(traceAffectedStories({statsPath, changedFiles: ["src/Button.tsx"],
-        stories: Array.from({length: 100}, (_, i) => ({...STORIES[i % 2], id: String(i)}))}).full);
+    const broad = traceAffectedStories({statsPath, changedFiles: ["src/Button.tsx"],
+        stories: Array.from({length: 100}, (_, i) => ({...STORIES[i % 2], id: String(i)}))});
+    assert.ok(broad.full && broad.fromGraph);
     writeFileSync(statsPath, JSON.stringify({modules: [
         {name: "./src/theme.ts", reasons: [{moduleName: "./.storybook/preview.tsx"}]},
     ]}));
-    assert.match(traceAffectedStories({statsPath, changedFiles: ["src/theme.ts"], stories: STORIES}).reason, /shared preview/);
+    const preview = traceAffectedStories({statsPath, changedFiles: ["src/theme.ts"], stories: STORIES});
+    assert.match(preview.reason, /shared preview/);
+    assert.ok(preview.full && preview.fromGraph);
 });
 
 test("persisted source graph traces a removed input and ignores unreachable code", () => {
