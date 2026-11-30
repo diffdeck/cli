@@ -2,7 +2,7 @@ import type {SourceGraph, TraceResult} from "./turbosnap";
 // Each worker reuses a page. Associate every resource requested in a chunk with
 // every story in that chunk: modules and fonts can stay in memory across switches.
 import {createHash} from "node:crypto";
-import {createReadStream, promises as fs} from "node:fs";
+import {createReadStream, existsSync, promises as fs} from "node:fs";
 import path from "node:path";
 
 export interface Group { ids: string[]; paths: string[]; external: boolean }
@@ -18,6 +18,16 @@ export function matchingSnapshot(value: any, settings: string): value is Snapsho
     return value?.version === 1 && value.settings === settings && value.hashes && typeof value.hashes === "object" &&
         Array.isArray(value.groups) && value.groups.every((g: Group) => g && strings(g.ids) && strings(g.paths) &&
             typeof g.external === "boolean" && g.paths.every(p => Object.hasOwn(value.hashes, p) && typeof value.hashes[p] === "string"));
+}
+
+// Changed files a bundle graph cannot see: removed non-source files, public or
+// static assets, stylesheets and fonts, and anything matching --build-input (a
+// config the build bakes into the bundle, for example). Only a comparison of the
+// files each story requested can scope them.
+export function unseenInputs(changed: string[], buildInputs: RegExp[] = [], exists: (f: string) => boolean = existsSync): string[] {
+    return changed.filter(f => buildInputs.some(re => re.test(f)) ||
+        (!exists(f) && !/\.[cm]?[jt]sx?$/i.test(f)) || /(^|\/)(public|static)\//.test(f) ||
+        /\.(png|jpe?g|webp|avif|svg|gif|ico|woff2?|ttf|otf|css)$/i.test(f));
 }
 
 export const cacheFile = (dir: string, host: string, id: string) => path.join(dir, digest(host + "\n" + id) + ".json");

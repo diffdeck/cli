@@ -3,7 +3,7 @@ import {test} from "node:test";
 import {mkdtemp, writeFile, rm} from "node:fs/promises";
 import {tmpdir} from "node:os";
 import path from "node:path";
-import {recordRequest, AssetHashes, compare, scopeFullRender, Snapshot, unchangedBuild} from "./browserTrace";
+import {recordRequest, AssetHashes, compare, scopeFullRender, Snapshot, unchangedBuild, unseenInputs} from "./browserTrace";
 
 test("baseline browser assets scope generated output, missing assets and new stories", async t => {
     const dir = await mkdtemp(path.join(tmpdir(), "dd-assets"));
@@ -98,4 +98,13 @@ test("a conflict in one capture lane invalidates all inherited lanes for that st
     const hashes = {font: "c"};
     assert.deepEqual(carryGroups(prior, new Set(["a", "b"]), hashes), [{ids: ["b"], paths: ["css"], external: false}]);
     assert.deepEqual(hashes, {font: "c", css: "b"});
+});
+
+test("--build-input marks graph-invisible build inputs for a browser comparison", () => {
+    const exists = () => true;
+    const changed = ["config/config.production.yaml", "src/Button.tsx", "docs/notes.md"];
+    assert.deepEqual(unseenInputs(changed, [], exists), []);
+    assert.deepEqual(unseenInputs(changed, [/^config\/.*\.ya?ml$/], exists), ["config/config.production.yaml"]);
+    // Existing rules still apply: assets and removed non-source files.
+    assert.deepEqual(unseenInputs(["public/logo.svg", "gone.json", "gone.ts"], [], f => !f.startsWith("gone")), ["public/logo.svg", "gone.json"]);
 });

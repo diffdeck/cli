@@ -28,7 +28,7 @@ import {createRequire} from "node:module";
 import {boolOption, ParsedArgs, productOption, stringOption} from "../args";
 import {AUTH_HEADER, buildUrl, DEFAULT_HOST, errorMessage, uploadMultipart, UploadFile} from "../http";
 import {createTarGz, countFiles} from "../tar";
-import {AssetHashes, cacheFile, carryGroups, compare, Group, matchingSnapshot, recordRequest, scopeFullRender, Snapshot, unchangedBuild} from "../browserTrace";
+import {AssetHashes, cacheFile, carryGroups, compare, Group, matchingSnapshot, recordRequest, scopeFullRender, Snapshot, unchangedBuild, unseenInputs} from "../browserTrace";
 import {metadataOnly} from "../npmMetadata";
 import {readSourceGraph, traceAffectedStories} from "../turbosnap";
 
@@ -92,6 +92,10 @@ Options:
                         fixtures/mocks under .storybook/ that only specific stories use
                         (e.g. '(^|/)\\.storybook/mocks/'). A file excused this way that
                         isn't found in the bundle graph still triggers a full render.
+  --build-input <res>   Comma-separated regexes of build inputs the module graph can't
+                        see (e.g. a config file baked into the bundle at build time).
+                        A change compares every story's recorded browser inputs against
+                        the baseline (needs --trace-cache), else renders everything.
   --help                Show this help.
 
 Incremental rendering (TurboSnap):
@@ -393,6 +397,10 @@ export async function runScreenshotStorybook(parsed: ParsedArgs): Promise<number
             .filter((re): re is RegExp => re !== null);
     const extraGlobalPatterns = parsePatterns(stringOption(parsed.options, ["global", "global-pattern"]), "--global");
     const globalExcludePatterns = parsePatterns(stringOption(parsed.options, ["global-exclude", "not-global"]), "--global-exclude");
+    // `--build-input` names files the build reads but the module graph never
+    // shows (e.g. a config baked into process.env). A change to one compares every
+    // story's browser inputs instead of trusting the graph's "not in the bundle".
+    const buildInputPatterns = parsePatterns(stringOption(parsed.options, ["build-input"]), "--build-input");
 
     if (!dir) {
         console.error("Error: --dir <storybook-static> is required.");
@@ -479,8 +487,8 @@ export async function runScreenshotStorybook(parsed: ParsedArgs): Promise<number
                     // fetches of static assets. Compare the baseline browser inputs as well.
                     const lockPath = /(^|\/)(package(-lock)?\.json|yarn\.lock|pnpm-lock\.yaml)$/;
                     const removedSource = changed.filter(f => !existsSync(f) && /\.[cm]?[jt]sx?$/i.test(f));
-                    const unknownInput = changed.some(f => (!existsSync(f) && !/\.[cm]?[jt]sx?$/i.test(f)) || /(^|\/)(public|static)\//.test(f) ||
-                        /\.(png|jpe?g|webp|avif|svg|gif|ico|woff2?|ttf|otf|css)$/i.test(f));
+                    const unseen = unseenInputs(changed, buildInputPatterns);
+                    const unknownInput = unseen.length > 0;
                     const lockFallback = trace.full && changed.some(f =>
                         lockPath.test(f) && trace.reason === `global file changed: ${f}`);
                     // An explicit --global rule always forces a full render.
@@ -523,6 +531,12 @@ export async function runScreenshotStorybook(parsed: ParsedArgs): Promise<number
                         } catch (e: any) {
                             trace = {full: true, affectedStoryIds: [], reason: `browser trace: ${e.code || e.message}`};
                         }
+                    }
+                    // Without a baseline browser trace nothing can scope a --build-input
+                    // change: the graph would carry every story forward unseen.
+                    const buildInputHit = changed.find(f => buildInputPatterns.some(re => re.test(f)));
+                    if (buildInputHit && !previous && !trace.full) {
+                        trace = {full: true, affectedStoryIds: [], reason: `build input changed without a baseline browser trace: ${buildInputHit}`};
                     }
                     const baselineSource = previous?.source;
                     if (!trace.full && !buildUnchanged && baselineSource) {
