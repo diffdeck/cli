@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.9.0](https://github.com/diffdeck/cli/compare/v1.8.0...v1.9.0) (2026-12-08)
+
+
+### Features
+
+* scope graph-only full renders with the browser trace ([#22](https://github.com/diffdeck/cli/issues/22)) ([8c2aa40](https://github.com/diffdeck/cli/commit/8c2aa40c4e5e1874b1279047d67e3155c7a136fb))
+
 ## [1.8.0](https://github.com/diffdeck/cli/compare/v1.7.0...v1.8.0) (2026-11-27)
 
 
