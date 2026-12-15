@@ -12,6 +12,8 @@
     "url": "https://github.com/diffdeck/cli/issues"
   },
   "keywords": [
+    "storybook-addon",
+    "test",
     "diffdeck",
     "visual-testing",
     "storybook",
@@ -21,6 +23,19 @@
     "screenshots",
     "recordings"
   ],
+  "storybook": {
+    "displayName": "DiffDeck",
+    "supportedFrameworks": [
+      "react",
+      "vue",
+      "angular",
+      "svelte",
+      "web-components",
+      "html",
+      "preact",
+      "solid"
+    ]
+  },
   "type": "commonjs",
   "bin": {
     "diffdeck": "dist/cli.js"
