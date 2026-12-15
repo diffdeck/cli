@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.9.1](https://github.com/diffdeck/cli/compare/v1.9.0...v1.9.1) (2026-12-15)
+
+
+### Bug Fixes
+
+* add Storybook integrations catalog metadata ([#24](https://github.com/diffdeck/cli/issues/24)) ([e4fa784](https://github.com/diffdeck/cli/commit/e4fa78468171bece409b661d00546722db2a96da))
+
 ## [1.9.0](https://github.com/diffdeck/cli/compare/v1.8.0...v1.9.0) (2026-12-08)
 
 
